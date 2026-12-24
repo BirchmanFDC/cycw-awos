@@ -1,0 +1,261 @@
+# Reads the Chilliwack Airport (CYCW) AWOS page and saves the readings as
+# this repository's "data" branch:
+#   cycw.json             the latest reading, for the widget
+#   history/2026-12.csv   every reading of a month, for Excel (times are UTC)
+#   history/index.json    the list of months, for a web page
+# For a quick look only, not for flight planning or operations.
+name: CYCW AWOS relay
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0,15,30,45 * * * *"   # every 15 minutes, on the quarter hour
+
+# Nothing gets write access unless a job below asks for it.
+permissions: {}
+
+concurrency:
+  group: awos
+  cancel-in-progress: false
+
+jobs:
+  # Opens the outside web page. This job has no access to the repository.
+  read:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    outputs:
+      ok: ${{ steps.read.outputs.ok }}
+      data: ${{ steps.read.outputs.data }}
+    steps:
+      - name: Install the page reader
+        run: pip install --quiet --break-system-packages playwright==1.63.0
+
+      - name: Read the AWOS page
+        id: read
+        env:
+          AWOS_URL: https://cycw.awos.live/home
+        run: |
+          cat > read.py <<'PY'
+          import base64, json, os, re, sys
+          from datetime import datetime, timezone
+          from playwright.sync_api import sync_playwright
+
+          REPORT = re.compile(r"\b(METAR|SPECI|OMO) CYCW \d{6}Z[A-Z0-9 /+$.-]*")
+          FIELDS = {"Date Time": "time", "Wind (mag)": "wind", "Temperature": "temperature",
+                    "Dew Point": "dewPoint", "Altimeter": "altimeter", "Density Alt": "densityAltitude",
+                    "Visibility": "visibility", "Present Weather": "weather", "Sky Condition": "sky"}
+
+          def stop(message, page_text=""):
+              print(page_text[:3000])
+              # A manual run fails visibly. A scheduled one only warns, so GitHub sends no pile of emails.
+              manual = os.environ.get("GITHUB_EVENT_NAME") != "schedule"
+              print(("::error::" if manual else "::warning::") + message)
+              sys.exit(1 if manual else 0)
+
+          with sync_playwright() as p:
+              browser = p.chromium.launch(channel=os.environ.get("AWOS_CHANNEL", "chrome"))
+              page = browser.new_page(viewport={"width": 1280, "height": 1600})
+              try:
+                  page.goto(os.environ["AWOS_URL"], wait_until="domcontentloaded", timeout=60000)
+                  page.wait_for_function(
+                      r"() => /CYCW \d{6}Z/.test(document.body.innerText) && /\d @ \d\d:\d\d/.test(document.body.innerText)",
+                      timeout=int(os.environ.get("AWOS_WAIT", "90000")))
+                  page.wait_for_timeout(3000)
+              except Exception as error:
+                  try:
+                      text = page.inner_text("body")
+                  except Exception:
+                      text = ""
+                  stop("No readings appeared on the AWOS page: " + str(error).splitlines()[0], text)
+              rows = page.eval_on_selector_all(
+                  "tr", "rows => rows.map(r => [...r.cells].map(c => c.innerText.replace(/\\s+/g, ' ').trim()))")
+              text = page.inner_text("body")
+              browser.close()
+
+          now, reports, category = {}, [], None
+          for cells in rows:
+              if len(cells) >= 2 and cells[0] in FIELDS:
+                  now[FIELDS[cells[0]]] = cells[1] or None
+                  continue
+              line = " ".join(cells)
+              found = REPORT.search(line)
+              if found:
+                  badge = re.search(r"\b(LIFR|MVFR|IFR|VFR)\b", line[:found.start()])
+                  category = category or (badge and badge.group(1))
+                  if found.group(0) not in reports:
+                      reports.append(found.group(0).strip())
+          try:
+              observed = datetime.strptime(now["time"], "%d %b %Y @ %H:%M:%S Z").replace(tzinfo=timezone.utc)
+          except (KeyError, TypeError, ValueError):
+              stop("The AWOS page has changed: no observation time found", text)
+
+          data = {"station": "CYCW", "name": "Chilliwack Airport", "source": "https://cycw.awos.live/home",
+                  "observed": observed.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                  "fetched": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                  "category": category, "now": now,
+                  "report": reports[0] if reports else None, "history": reports[1:40]}
+          os.makedirs("out", exist_ok=True)
+          with open("out/cycw.json", "w") as f:
+              json.dump(data, f, indent=1)
+          print(json.dumps(data, indent=1))
+          if os.environ.get("GITHUB_OUTPUT"):
+              with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+                  f.write("ok=true\ndata=" + base64.b64encode(json.dumps(data).encode()).decode() + "\n")
+          PY
+          python3 read.py
+
+  # Saves the checked readings. The only job that can write, and it never opens the web page.
+  save:
+    needs: read
+    if: needs.read.outputs.ok == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Save the readings
+        env:
+          DATA: ${{ needs.read.outputs.data }}
+          REMOTE: https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git
+        run: |
+          cat > merge.py <<'PY'
+          import base64, csv, glob, json, os, re
+          from datetime import datetime, timedelta
+
+          COLUMNS = ["observed_utc", "type", "wind_dir_deg", "wind_kt", "gust_kt", "visibility_sm", "ceiling_ft",
+                     "sky", "weather", "temp_c", "dewpoint_c", "altimeter_inhg", "density_alt_ft", "precip_in",
+                     "category", "report"]
+
+          def when(ddhhmm, near):
+              # A report gives only day and time: take the month that puts it closest before the reading.
+              for back in range(0, 32):
+                  day = (near + timedelta(days=1) - timedelta(days=back)).date()
+                  if day.day == int(ddhhmm[:2]):
+                      return datetime(day.year, day.month, day.day, int(ddhhmm[2:4]), int(ddhhmm[4:6]))
+              raise ValueError(ddhhmm)
+
+          def parse(report, near):
+              kind, _, stamp = report.split()[:3]
+              body = report.split(" RMK ")[0]
+              row = dict.fromkeys(COLUMNS, "")
+              row.update(observed_utc=when(stamp, near).strftime("%Y-%m-%d %H:%M"), type=kind, report=report)
+              m = re.search(r"\b(\d{3}|VRB)(\d{2,3})(?:G(\d{2,3}))?KT\b", body)
+              if m:
+                  row["wind_dir_deg"] = m[1] if m[1] == "VRB" else int(m[1])
+                  row["wind_kt"] = int(m[2])
+                  row["gust_kt"] = int(m[3]) if m[3] else ""
+              m = re.search(r"(?<=\s)M?(?:(\d+) )?(\d+)(?:/(\d+))?SM\b", body)
+              vis = None
+              if m:
+                  vis = round(int(m[1] or 0) + int(m[2]) / int(m[3] or 1), 3)
+                  row["visibility_sm"] = vis
+              layers = re.findall(r"\b(?:(?:FEW|SCT|BKN|OVC|VV)\d{3}|CLR|SKC)\b", body)
+              row["sky"] = " ".join(layers)
+              heights = [int(x[-3:]) * 100 for x in layers if x[:3] in ("BKN", "OVC") or x[:2] == "VV"]
+              ceiling = min(heights) if heights else None
+              row["ceiling_ft"] = "" if ceiling is None else ceiling
+              # "-RA" would look like a formula to Excel, so it becomes "light RA".
+              weather = []
+              for word in body.split()[3:]:
+                  if re.fullmatch(r"[+-]?(?:VC)?(?:(?:MI|PR|BC|DR|BL|SH|TS|FZ)|(?:DZ|RA|SN|SG|IC|PL|GR|GS|UP|BR|FG|FU|VA|DU|SA|HZ|PY|PO|SQ|FC|SS|DS))+", word):
+                      weather.append({"-": "light ", "+": "heavy "}.get(word[0], "") + word.lstrip("+-"))
+              row["weather"] = " ".join(weather)
+              m = re.search(r"\bT([01])(\d{3})([01])(\d{3})\b", report)
+              if m:
+                  row["temp_c"] = int(m[2]) / 10 * (-1 if m[1] == "1" else 1)
+                  row["dewpoint_c"] = int(m[4]) / 10 * (-1 if m[3] == "1" else 1)
+              else:
+                  m = re.search(r"\s(M?\d{2})/(M?\d{2})?(?:\s|$)", body)
+                  if m:
+                      row["temp_c"] = int(m[1].replace("M", "-"))
+                      row["dewpoint_c"] = int(m[2].replace("M", "-")) if m[2] else ""
+              m = re.search(r"\bA(\d{4})\b", body)
+              row["altimeter_inhg"] = "%.2f" % (int(m[1]) / 100) if m else ""
+              m = re.search(r"\bP(\d{4})\b", report)
+              row["precip_in"] = "%.2f" % (int(m[1]) / 100) if m else ""
+              if vis is not None:
+                  c = 99999 if ceiling is None else ceiling
+                  row["category"] = "LIFR" if c < 500 or vis < 1 else "IFR" if c < 1000 or vis < 3 else "MVFR" if c <= 3000 or vis <= 5 else "VFR"
+              return row
+
+          # Trust nothing from the web page: keep only the expected fields, short and in plain characters.
+          def clean(value, limit=60):
+              return re.sub(r"[^A-Za-z0-9 .,:;@/+-]", "", str(value))[:limit].strip() if value else None
+
+          def is_report(value):
+              return isinstance(value, str) and re.fullmatch(r"(METAR|SPECI|OMO) CYCW \d{6}Z[A-Z0-9 /+$.-]{0,300}", value)
+
+          raw = json.loads(base64.b64decode(os.environ["DATA"]))
+          fields = ["time", "wind", "temperature", "dewPoint", "altimeter", "densityAltitude", "visibility", "weather", "sky"]
+          data = {"station": "CYCW", "name": "Chilliwack Airport", "source": "https://cycw.awos.live/home",
+                  "observed": clean(raw["observed"]), "fetched": clean(raw["fetched"]),
+                  "category": raw.get("category") if raw.get("category") in ("VFR", "MVFR", "IFR", "LIFR") else None,
+                  "now": {k: clean(raw["now"].get(k)) for k in fields},
+                  "report": raw["report"] if is_report(raw.get("report")) else None,
+                  "history": [r for r in raw.get("history", [])[:40] if is_report(r)]}
+          near = datetime.strptime(data["observed"], "%Y-%m-%dT%H:%M:%SZ")
+          months = {}
+          for i, report in enumerate([data["report"]] + data["history"]):
+              if not report:
+                  continue
+              try:
+                  row = parse(report, near)
+              except Exception as error:
+                  print("Skipped a report:", report, error)
+                  continue
+              if i == 0:
+                  m = re.match(r"-?\d+", data["now"].get("densityAltitude") or "")
+                  row["density_alt_ft"] = m[0] if m else ""
+              months.setdefault(row["observed_utc"][:7], []).append(row)
+
+          os.makedirs("data/history", exist_ok=True)
+          for month, new in months.items():
+              path = "data/history/" + month + ".csv"
+              rows = {}
+              if os.path.exists(path):
+                  with open(path, newline="", encoding="utf-8") as f:
+                      for old in csv.DictReader(f):
+                          rows[(old["observed_utc"], old["type"])] = old
+              before = len(rows)
+              for row in new:
+                  rows.setdefault((row["observed_utc"], row["type"]), row)
+              with open(path, "w", newline="", encoding="utf-8") as f:
+                  out = csv.DictWriter(f, COLUMNS, extrasaction="ignore")
+                  out.writeheader()
+                  out.writerows(rows[k] for k in sorted(rows))
+              print(path, before, "->", len(rows), "rows")
+          files = sorted(os.path.basename(p) for p in glob.glob("data/history/*.csv"))
+          json.dump({"station": "CYCW", "files": files}, open("data/history/index.json", "w"))
+          json.dump(data, open("data/cycw.json", "w"), indent=1)
+          PY
+
+          # Start from the saved history. If it exists but cannot be fetched, stop, so nothing is overwritten.
+          rm -rf data
+          code=0
+          git ls-remote --exit-code --heads "$REMOTE" data > /dev/null || code=$?
+          if [ "$code" = 0 ]; then
+            git clone --quiet --depth 2 --branch data "$REMOTE" data
+          elif [ "$code" = 2 ]; then
+            git init --quiet --initial-branch=data data
+            git -C data remote add origin "$REMOTE"
+          else
+            echo "::error::Could not reach the saved history"; exit 1
+          fi
+
+          python3 merge.py
+          cd data
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git diff --cached --quiet && exit 0
+          # One saved version per day: later runs of the day replace it, and earlier days stay as backups.
+          today="CYCW readings $(date -u +%F)"
+          if [ "$code" = 0 ] && [ "$(git log -1 --format=%s)" = "$today" ]; then
+            old=$(git rev-parse HEAD)
+            git commit --quiet --amend -m "$today"
+            git push --quiet --force-with-lease=data:"$old" origin HEAD:data
+          else
+            git commit --quiet -m "$today"
+            git push --quiet origin HEAD:data
+          fi
+          
